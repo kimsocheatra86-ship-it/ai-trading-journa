@@ -1,0 +1,815 @@
+import os
+import sqlite3
+import base64
+from datetime import datetime, date
+
+import pandas as pd
+import streamlit as st
+from dotenv import load_dotenv
+from openai import OpenAI
+
+
+# ============================================================
+# CONFIG
+# ============================================================
+
+load_dotenv()
+
+DB_NAME = "trading_journal.db"
+
+st.set_page_config(
+    page_title="AI Trading Journal",
+    page_icon="📈",
+    layout="wide"
+)
+
+
+# ============================================================
+# OPENAI
+# ============================================================
+
+API_KEY = os.getenv("OPENAI_API_KEY")
+
+if API_KEY:
+    client = OpenAI(api_key=API_KEY)
+else:
+    client = None
+
+
+# ============================================================
+# DATABASE
+# ============================================================
+
+def get_connection():
+    return sqlite3.connect(DB_NAME)
+
+
+def init_database():
+
+    conn = get_connection()
+
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+            trade_date TEXT,
+            market TEXT,
+            direction TEXT,
+
+            timeframe TEXT,
+            setup TEXT,
+
+            entry REAL,
+            stop_loss REAL,
+            take_profit REAL,
+
+            lot_size REAL,
+            risk_amount REAL,
+
+            result TEXT,
+            pnl REAL,
+            r_multiple REAL,
+
+            emotion TEXT,
+            reason TEXT,
+
+            screenshot_name TEXT,
+
+            ai_analysis TEXT,
+            ai_grade TEXT,
+
+            created_at TEXT
+        )
+    """)
+
+    conn.commit()
+    conn.close()
+
+
+init_database()
+
+
+# ============================================================
+# DATABASE FUNCTIONS
+# ============================================================
+
+def save_trade(data):
+
+    conn = get_connection()
+
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        INSERT INTO trades (
+            trade_date,
+            market,
+            direction,
+            timeframe,
+            setup,
+            entry,
+            stop_loss,
+            take_profit,
+            lot_size,
+            risk_amount,
+            result,
+            pnl,
+            r_multiple,
+            emotion,
+            reason,
+            screenshot_name,
+            ai_analysis,
+            ai_grade,
+            created_at
+        )
+
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        data["trade_date"],
+        data["market"],
+        data["direction"],
+        data["timeframe"],
+        data["setup"],
+        data["entry"],
+        data["stop_loss"],
+        data["take_profit"],
+        data["lot_size"],
+        data["risk_amount"],
+        data["result"],
+        data["pnl"],
+        data["r_multiple"],
+        data["emotion"],
+        data["reason"],
+        data["screenshot_name"],
+        data["ai_analysis"],
+        data["ai_grade"],
+        datetime.now().isoformat()
+    ))
+
+    conn.commit()
+    conn.close()
+
+
+def load_trades():
+
+    conn = get_connection()
+
+    df = pd.read_sql_query(
+        "SELECT * FROM trades ORDER BY id DESC",
+        conn
+    )
+
+    conn.close()
+
+    return df
+
+
+# ============================================================
+# AI IMAGE
+# ============================================================
+
+def image_to_data_url(uploaded_file):
+
+    if uploaded_file is None:
+        return None
+
+    image_bytes = uploaded_file.getvalue()
+
+    encoded = base64.b64encode(image_bytes).decode("utf-8")
+
+    mime_type = uploaded_file.type
+
+    return f"data:{mime_type};base64,{encoded}"
+
+
+# ============================================================
+# AI TRADE ANALYSIS
+# ============================================================
+
+def analyze_trade_with_ai(trade, image_data_url=None):
+
+    if not client:
+
+        return (
+            "AI is not connected.\n\n"
+            "Please add OPENAI_API_KEY to your .env file.",
+            "N/A"
+        )
+
+    system_prompt = """
+You are an experienced professional trading journal coach.
+
+Your job is NOT to predict the market.
+
+Do NOT tell the trader to buy or sell.
+
+Analyze the completed trade based only on the information provided.
+
+Focus on:
+
+1. Trade quality
+2. Rule following
+3. Risk management
+4. Entry quality
+5. Stop loss and take profit logic
+6. Psychology
+7. Mistakes
+8. Lesson
+9. Improvement for the next trade
+
+Give a grade from A to F.
+
+Be honest and critical.
+
+Never guarantee future profits.
+"""
+
+    trade_text = f"""
+TRADE INFORMATION
+
+Date: {trade['trade_date']}
+Market: {trade['market']}
+Direction: {trade['direction']}
+Timeframe: {trade['timeframe']}
+Setup: {trade['setup']}
+
+Entry: {trade['entry']}
+Stop Loss: {trade['stop_loss']}
+Take Profit: {trade['take_profit']}
+
+Lot Size: {trade['lot_size']}
+Risk Amount: ${trade['risk_amount']}
+
+Result: {trade['result']}
+P&L: ${trade['pnl']}
+R Multiple: {trade['r_multiple']}R
+
+Emotion:
+{trade['emotion']}
+
+Reason for Entry:
+{trade['reason']}
+"""
+
+    content = [
+        {
+            "type": "input_text",
+            "text": trade_text
+        }
+    ]
+
+    if image_data_url:
+
+        content.append({
+            "type": "input_image",
+            "image_url": image_data_url
+        })
+
+        trade_text += """
+A chart screenshot has also been provided.
+
+Use the screenshot only as additional evidence.
+Do not invent information that cannot be seen.
+"""
+
+    try:
+
+        response = client.responses.create(
+            model="gpt-5.5",
+
+            instructions=system_prompt,
+
+            input=[
+                {
+                    "role": "user",
+                    "content": content
+                }
+            ]
+        )
+
+        result = response.output_text
+
+        # Try to extract grade
+        grade = "N/A"
+
+        for letter in ["A+", "A", "B+", "B", "C+", "C", "D", "F"]:
+
+            if f"Grade: {letter}" in result:
+                grade = letter
+                break
+
+        return result, grade
+
+    except Exception as e:
+
+        return f"AI Error: {str(e)}", "ERROR"
+
+
+# ============================================================
+# AI WEEKLY REVIEW
+# ============================================================
+
+def weekly_ai_review(df):
+
+    if not client:
+
+        return "Please configure OPENAI_API_KEY first."
+
+    if df.empty:
+
+        return "No trades available."
+
+    recent = df.head(50).copy()
+
+    columns = [
+        "trade_date",
+        "market",
+        "direction",
+        "setup",
+        "result",
+        "pnl",
+        "r_multiple",
+        "emotion",
+        "ai_grade"
+    ]
+
+    recent = recent[columns]
+
+    data = recent.to_string(index=False)
+
+    prompt = f"""
+You are a professional trading performance coach.
+
+Analyze these recent trading journal records:
+
+{data}
+
+Create a Weekly Trading Review.
+
+Include:
+
+1. Overall performance
+2. Win rate
+3. Total P&L
+4. Total R
+5. Best setup
+6. Worst setup
+7. Most repeated mistake
+8. Psychology problem
+9. Risk management problem
+10. What the trader did well
+11. ONE main thing to improve next week
+12. Professional advice
+
+Do not predict future market direction.
+Do not give buy/sell signals.
+"""
+
+    try:
+
+        response = client.responses.create(
+            model="gpt-5.5",
+            instructions="Be a strict but helpful professional trading coach.",
+            input=prompt
+        )
+
+        return response.output_text
+
+    except Exception as e:
+
+        return f"AI Error: {str(e)}"
+
+
+# ============================================================
+# SIDEBAR
+# ============================================================
+
+st.sidebar.title("📈 AI Trading Journal")
+
+page = st.sidebar.radio(
+    "Menu",
+    [
+        "Dashboard",
+        "Add Trade",
+        "Trade History",
+        "AI Weekly Review"
+    ]
+)
+
+
+# ============================================================
+# DASHBOARD
+# ============================================================
+
+if page == "Dashboard":
+
+    st.title("📊 Trading Dashboard")
+
+    df = load_trades()
+
+    if df.empty:
+
+        st.info("No trades yet. Go to 'Add Trade' to create your first journal.")
+
+    else:
+
+        total_trades = len(df)
+
+        wins = len(df[df["result"] == "WIN"])
+
+        losses = len(df[df["result"] == "LOSS"])
+
+        win_rate = (
+            wins / total_trades * 100
+            if total_trades > 0
+            else 0
+        )
+
+        total_pnl = df["pnl"].fillna(0).sum()
+
+        total_r = df["r_multiple"].fillna(0).sum()
+
+        avg_r = df["r_multiple"].fillna(0).mean()
+
+        col1, col2, col3, col4, col5 = st.columns(5)
+
+        col1.metric(
+            "Trades",
+            total_trades
+        )
+
+        col2.metric(
+            "Win Rate",
+            f"{win_rate:.1f}%"
+        )
+
+        col3.metric(
+            "Total P&L",
+            f"${total_pnl:.2f}"
+        )
+
+        col4.metric(
+            "Total R",
+            f"{total_r:.2f}R"
+        )
+
+        col5.metric(
+            "Average R",
+            f"{avg_r:.2f}R"
+        )
+
+        st.divider()
+
+        st.subheader("📈 P&L by Trade")
+
+        chart_df = df.copy()
+
+        chart_df["cumulative_pnl"] = (
+            chart_df["pnl"]
+            .fillna(0)
+            .cumsum()
+        )
+
+        chart_df = chart_df.sort_values("id")
+
+        st.line_chart(
+            chart_df.set_index("id")["cumulative_pnl"]
+        )
+
+        st.subheader("📊 Results")
+
+        result_counts = df["result"].value_counts()
+
+        st.bar_chart(result_counts)
+
+        st.subheader("🧠 AI Grades")
+
+        grade_counts = df["ai_grade"].value_counts()
+
+        st.bar_chart(grade_counts)
+
+
+# ============================================================
+# ADD TRADE
+# ============================================================
+
+elif page == "Add Trade":
+
+    st.title("📝 Add New Trade")
+
+    with st.form("trade_form"):
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+
+            trade_date = st.date_input(
+                "Trade Date",
+                value=date.today()
+            )
+
+            market = st.text_input(
+                "Market",
+                value="XAUUSD"
+            )
+
+            direction = st.selectbox(
+                "Direction",
+                ["BUY", "SELL"]
+            )
+
+            timeframe = st.selectbox(
+                "Timeframe",
+                ["1M", "5M", "15M", "30M", "1H", "4H", "1D"]
+            )
+
+        with col2:
+
+            setup = st.text_input(
+                "Setup",
+                placeholder="Liquidity Sweep + FVG"
+            )
+
+            entry = st.number_input(
+                "Entry",
+                min_value=0.0,
+                format="%.5f"
+            )
+
+            stop_loss = st.number_input(
+                "Stop Loss",
+                min_value=0.0,
+                format="%.5f"
+            )
+
+            take_profit = st.number_input(
+                "Take Profit",
+                min_value=0.0,
+                format="%.5f"
+            )
+
+        with col3:
+
+            lot_size = st.number_input(
+                "Lot Size",
+                min_value=0.0,
+                value=0.01,
+                step=0.01
+            )
+
+            risk_amount = st.number_input(
+                "Risk Amount ($)",
+                min_value=0.0,
+                value=50.0,
+                step=5.0
+            )
+
+            result = st.selectbox(
+                "Result",
+                ["WIN", "LOSS", "BREAKEVEN"]
+            )
+
+            pnl = st.number_input(
+                "P&L ($)",
+                value=0.0,
+                step=1.0
+            )
+
+            r_multiple = st.number_input(
+                "R Multiple",
+                value=0.0,
+                step=0.1
+            )
+
+        emotion = st.text_area(
+            "Emotion",
+            placeholder="Calm, confident, fearful, FOMO, revenge..."
+        )
+
+        reason = st.text_area(
+            "Why did you enter this trade?",
+            placeholder="Explain your setup and reasoning..."
+        )
+
+        screenshot = st.file_uploader(
+            "Upload Chart Screenshot",
+            type=["png", "jpg", "jpeg"]
+        )
+
+        submitted = st.form_submit_button(
+            "🤖 Analyze & Save Trade"
+        )
+
+    if submitted:
+
+        trade = {
+
+            "trade_date": str(trade_date),
+
+            "market": market,
+
+            "direction": direction,
+
+            "timeframe": timeframe,
+
+            "setup": setup,
+
+            "entry": entry,
+
+            "stop_loss": stop_loss,
+
+            "take_profit": take_profit,
+
+            "lot_size": lot_size,
+
+            "risk_amount": risk_amount,
+
+            "result": result,
+
+            "pnl": pnl,
+
+            "r_multiple": r_multiple,
+
+            "emotion": emotion,
+
+            "reason": reason,
+
+            "screenshot_name":
+                screenshot.name
+                if screenshot
+                else ""
+        }
+
+        with st.spinner("🤖 AI is analyzing your trade..."):
+
+            image_url = image_to_data_url(
+                screenshot
+            )
+
+            analysis, grade = analyze_trade_with_ai(
+                trade,
+                image_url
+            )
+
+        trade["ai_analysis"] = analysis
+
+        trade["ai_grade"] = grade
+
+        save_trade(trade)
+
+        st.success(
+            "Trade saved successfully!"
+        )
+
+        st.subheader(
+            f"🤖 AI Grade: {grade}"
+        )
+
+        st.markdown(
+            analysis
+        )
+
+
+# ============================================================
+# TRADE HISTORY
+# ============================================================
+
+elif page == "Trade History":
+
+    st.title("📚 Trade History")
+
+    df = load_trades()
+
+    if df.empty:
+
+        st.info("No trades yet.")
+
+    else:
+
+        display_columns = [
+            "id",
+            "trade_date",
+            "market",
+            "direction",
+            "setup",
+            "result",
+            "pnl",
+            "r_multiple",
+            "ai_grade"
+        ]
+
+        st.dataframe(
+            df[display_columns],
+            use_container_width=True
+        )
+
+        st.divider()
+
+        selected_id = st.number_input(
+            "Enter Trade ID to view AI analysis",
+            min_value=1,
+            step=1
+        )
+
+        selected = df[
+            df["id"] == selected_id
+        ]
+
+        if not selected.empty:
+
+            row = selected.iloc[0]
+
+            st.subheader(
+                f"Trade #{selected_id}"
+            )
+
+            st.write(
+                f"**Market:** {row['market']}"
+            )
+
+            st.write(
+                f"**Direction:** {row['direction']}"
+            )
+
+            st.write(
+                f"**Setup:** {row['setup']}"
+            )
+
+            st.write(
+                f"**Result:** {row['result']}"
+            )
+
+            st.write(
+                f"**P&L:** ${row['pnl']}"
+            )
+
+            st.write(
+                f"**R:** {row['r_multiple']}R"
+            )
+
+            st.write(
+                f"**Grade:** {row['ai_grade']}"
+            )
+
+            st.divider()
+
+            st.subheader(
+                "🤖 AI Analysis"
+            )
+
+            st.markdown(
+                row["ai_analysis"]
+            )
+
+        st.divider()
+
+        csv = df.to_csv(
+            index=False
+        ).encode("utf-8")
+
+        st.download_button(
+            label="📥 Download Journal CSV",
+            data=csv,
+            file_name="trading_journal.csv",
+            mime="text/csv"
+        )
+
+
+# ============================================================
+# WEEKLY AI REVIEW
+# ============================================================
+
+elif page == "AI Weekly Review":
+
+    st.title("🧠 AI Weekly Trading Coach")
+
+    df = load_trades()
+
+    if df.empty:
+
+        st.info(
+            "Add some trades first."
+        )
+
+    else:
+
+        st.write(
+            "AI will analyze your recent trades and identify patterns."
+        )
+
+        if st.button(
+            "🤖 Generate Weekly Review"
+        ):
+
+            with st.spinner(
+                "AI is reviewing your trading..."
+            ):
+
+                review = weekly_ai_review(
+                    df
+                )
+
+            st.markdown(
+                review
+            )
